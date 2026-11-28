@@ -8,6 +8,7 @@ use super::helpers;
 use super::helpers::u8_to_u32_msb;
 use crc32fast::Hasher;
 use flate2::read::ZlibDecoder;
+use minifb::ScaleMode::UpperLeft;
 use std::io;
 use std::io::{Read, Result};
 
@@ -138,6 +139,10 @@ impl Png {
     }
 
     pub fn reconstruct_pixels(&self) -> Vec<u32> {
+        if self.ihdr.interlace != 0 {
+            panic!("PNG interlace is not supported - cant show PNG file.")
+        }
+
         let bpp = self.ihdr.bytes_per_pixel();
         let stride = self.ihdr.width as usize * bpp;
         let _scanline_width = 1 + stride; // how many bytes are in one row 1x filterbyte + x color bytes
@@ -146,12 +151,62 @@ impl Png {
 
         // TODO: need to change this to not consume the data_bytes - just iterate with a indes or iterator over it.
         let mut data_bytes = self.idat.bytes.clone();
-        for _line in 0..data_bytes.len() / stride {
+        for _line in (0..(data_bytes.len() / stride)).step_by(stride) {
             let filter = data_bytes[0];
-            for data_byte in data_bytes.drain(..stride) {
+            for _column in _line..(_line + stride) {
+                let this_data_byte = data_bytes[_column];
+                let left_data_byte = if _column == _line {
+                    0
+                } else {
+                    data_bytes[_column - 1]
+                };
+                let upper_data_byte = if _column < stride {
+                    0
+                } else {
+                    data_bytes[0.max(_column - stride)]
+                };
+                let upper_left_data_byte = if _column <= stride {
+                    0
+                } else {
+                    data_bytes[0.max(_column - stride - 1)]
+                };
+
                 match filter {
                     0 => {
-                        reconstructed_bytes.push(data_byte);
+                        reconstructed_bytes.push(this_data_byte);
+                    }
+                    1 => {
+                        let sum = u16::from(this_data_byte + left_data_byte);
+                        let byte = sum % 256;
+                        reconstructed_bytes.push(byte.try_into().unwrap());
+                    }
+                    2 => {
+                        let sum = u16::from(this_data_byte + upper_data_byte);
+                        let byte = sum % 256;
+                        reconstructed_bytes.push(byte.try_into().unwrap());
+                    }
+                    3 => {
+                        let sum =
+                            u16::from(this_data_byte + (left_data_byte + upper_data_byte) / 2);
+                        let byte = sum % 256;
+                        reconstructed_bytes.push(byte.try_into().unwrap());
+                    }
+                    4 => {
+                        let p = left_data_byte + upper_data_byte - upper_left_data_byte;
+                        let pa = i16::from(p - left_data_byte).abs();
+                        let pb = i16::from(p - upper_data_byte).abs();
+                        let pc = i16::from(p - upper_left_data_byte).abs();
+                        let paeth_prediction = if pa <= pb {
+                            left_data_byte
+                        } else if pb <= pc {
+                            upper_data_byte
+                        } else {
+                            upper_left_data_byte
+                        };
+
+                        let sum = u16::from(this_data_byte + paeth_prediction);
+                        let byte = sum % 256;
+                        reconstructed_bytes.push(byte.try_into().unwrap());
                     }
                     _ => continue,
                 }
